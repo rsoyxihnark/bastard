@@ -3715,6 +3715,95 @@ class Window(unittest.TestCase):
         self.assertEqual(row.cget("bg"), b.Theme.PANEL)
         self.assertEqual(row.title.cget("bg"), b.Theme.PANEL)
 
+    def test_a_source_that_can_record_is_green_before_the_first_trace_and_after_stop(self):
+        app = b.App(self.root, b.parse_options([]), b.setup_style(self.root))
+        ready = {name: ("ready", "ready") for name in b.SOURCE_NAMES}
+        ready[b.SRC_PM] = ("off", "Procmon64.exe not found")
+        ready[b.SRC_LOG] = ("failed", "wevtutil not found")
+        saved = b.source_readiness
+        try:
+            b.source_readiness = lambda _admin, _options=None: dict(ready)
+            app.readiness = None
+            app._refresh()
+            self.assertEqual(app.rows[b.SRC_REG].led.color, b.Theme.GREEN)
+            self.assertEqual(app.rows[b.SRC_REG].info.cget("text"), "ready")
+            self.assertEqual(app.rows[b.SRC_PM].led.color, b.Theme.MUTE)
+            self.assertEqual(app.rows[b.SRC_PM].info.cget("text"), "Procmon64.exe not found")
+            self.assertEqual(app.rows[b.SRC_LOG].led.color, b.Theme.RED)
+            home = self.home
+
+            class Trace:
+                started = time.time() - 5
+                stop_event = b.threading.Event()
+                finished = b.threading.Event()
+                log_path = os.path.join(home, "t.log")
+                writer = None
+                stopped_at = None
+
+            app.session = Trace()
+            app.hub.set_status(b.SRC_FILES, "running", "6 folders")
+            app._refresh()
+            self.assertEqual(app.rows[b.SRC_REG].led.color, b.Theme.MUTE)
+            self.assertEqual(app.rows[b.SRC_REG].info.cget("text"), "idle")
+            self.assertEqual(app.rows[b.SRC_FILES].info.cget("text"), "6 folders")
+            Trace.stop_event.set()
+            Trace.finished.set()
+            app.hub.set_status(b.SRC_FILES, "idle", "stopped")
+            app.hub.set_status(b.SRC_PROBE, "done", "0 problems, 8 warnings")
+            app.hub.set_status(b.SRC_TRACE, "failed", "logman failed")
+            app._check_session()
+            app._refresh()
+            self.assertEqual(app.rows[b.SRC_FILES].led.color, b.Theme.GREEN)
+            self.assertEqual(app.rows[b.SRC_FILES].info.cget("text"), "ready")
+            self.assertEqual(app.rows[b.SRC_PROBE].info.cget("text"), "0 problems, 8 warnings")
+            self.assertEqual(app.rows[b.SRC_TRACE].led.color, b.Theme.RED)
+            ready[b.SRC_PM] = ("ready", "ready")
+            app._refresh()
+            self.assertEqual(app.rows[b.SRC_PM].info.cget("text"), "Procmon64.exe not found")
+            app.readiness_at -= b.READY_RECHECK + 1
+            app._refresh()
+            self.assertEqual(app.rows[b.SRC_PM].led.color, b.Theme.GREEN)
+        finally:
+            b.source_readiness = saved
+
+    def test_readiness_names_what_keeps_a_source_from_recording(self):
+        saved = (b.IS_WIN, b.etw_core, b.EtwGuid, b.com_client, b.pythoncom, b.psutil, b.find_procmon,
+                 b.find_wevtutil, b.default_watch_folders)
+        try:
+            b.IS_WIN = True
+            b.etw_core, b.EtwGuid, b.com_client, b.pythoncom, b.psutil = object(), object(), object(), object(), None
+            b.find_procmon = lambda: "C:\\Tools\\Procmon64.exe"
+            b.find_wevtutil = lambda: "C:\\Windows\\System32\\wevtutil.exe"
+            b.default_watch_folders = lambda: [self.home]
+            ready = b.source_readiness(True)
+            self.assertEqual(set(ready), set(b.SOURCE_NAMES))
+            self.assertTrue(all(value == ("ready", "ready") for value in ready.values()), ready)
+            alone = b.source_readiness(False)
+            self.assertEqual(alone[b.SRC_PM], ("off", "needs administrator"))
+            self.assertEqual(alone[b.SRC_TRACE], ("off", "needs administrator"))
+            self.assertEqual(alone[b.SRC_PROC], ("failed", "psutil missing"))
+            self.assertEqual(alone[b.SRC_ETW], ("ready", "ready"))
+            b.find_procmon = lambda: ""
+            b.find_wevtutil = lambda: ""
+            b.etw_core = None
+            b.com_client = None
+            b.default_watch_folders = lambda: [os.path.join(self.home, "missing")]
+            gone = b.source_readiness(True, {"watch_folders": []})
+            self.assertEqual(gone[b.SRC_PM], ("off", "Procmon64.exe not found"))
+            self.assertEqual(gone[b.SRC_LOG], ("failed", "wevtutil not found"))
+            self.assertEqual(gone[b.SRC_ETW], ("off", "pywintrace missing"))
+            self.assertEqual(gone[b.SRC_WMI], ("off", "pywin32 missing"))
+            self.assertEqual(gone[b.SRC_FILES], ("off", "no folders found"))
+            self.assertEqual(gone[b.SRC_PROC], ("failed", "psutil missing"))
+            self.assertEqual(b.source_readiness(True, {"watch_folders": [self.home]})[b.SRC_FILES], ("ready", "ready"))
+            b.IS_WIN = False
+            other = b.source_readiness(True)
+            self.assertEqual(other[b.SRC_REG], ("off", "Windows only"))
+            self.assertEqual(other[b.SRC_PM], ("off", "Windows only"))
+        finally:
+            (b.IS_WIN, b.etw_core, b.EtwGuid, b.com_client, b.pythoncom, b.psutil, b.find_procmon,
+             b.find_wevtutil, b.default_watch_folders) = saved
+
     def test_every_toolbar_button_explains_itself_and_names_its_key(self):
         app = b.App(self.root, b.parse_options([]), b.setup_style(self.root))
         self.root.deiconify()

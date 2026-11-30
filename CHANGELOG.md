@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.13.1
+
+- A source in the sources panel now shows a green light and says ready when it can record, also before the first trace and after Stop.
+- A source that cannot record now says why in the sources panel before the first trace, such as needs administrator.
+- The legend under the sources panel now says green means running or ready, and gray means off or not available.
+
 ## 1.13.0
 
 - The title bar of Bastard and its dialogs is now dark on Windows 10 and 11, to match the rest of the window.

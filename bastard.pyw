@@ -28,7 +28,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
-VERSION = "1.13.0"
+VERSION = "1.13.1"
 
 APP_NAME = "Bastard"
 IS_WIN = os.name == "nt"
@@ -4188,6 +4188,39 @@ SOURCE_TYPES = (RegistrySource, FilesSource, ProcessSource, WindowsSource, EtwRa
 SOURCE_NAMES = [kind.name for kind in SOURCE_TYPES]
 
 
+def source_readiness(admin, options=None):
+    options = options or {}
+    folders = default_watch_folders() + list(options.get("watch_folders", []))
+    can_etw = IS_WIN and etw_core is not None and EtwGuid is not None
+    out = {}
+    for name in SOURCE_NAMES:
+        out[name] = ("off", "Windows only")
+    if any(path and os.path.isdir(path) for path in folders):
+        out[SRC_FILES] = ("ready", "ready")
+    else:
+        out[SRC_FILES] = ("off", "no folders found")
+    if psutil is not None or (can_etw and admin):
+        out[SRC_PROC] = ("ready", "ready")
+    else:
+        out[SRC_PROC] = ("failed", "psutil missing")
+    if not IS_WIN:
+        return out
+    for name in (SRC_REG, SRC_WIN, SRC_WALL, SRC_PROBE):
+        out[name] = ("ready", "ready")
+    out[SRC_ETW] = ("ready", "ready") if can_etw else ("off", "pywintrace missing")
+    if com_client is not None and pythoncom is not None:
+        out[SRC_WMI] = ("ready", "ready")
+    else:
+        out[SRC_WMI] = ("off", "pywin32 missing")
+    out[SRC_LOG] = ("ready", "ready") if find_wevtutil() else ("failed", "wevtutil not found")
+    if not find_procmon():
+        out[SRC_PM] = ("off", "Procmon64.exe not found")
+    else:
+        out[SRC_PM] = ("ready", "ready") if admin else ("off", "needs administrator")
+    out[SRC_TRACE] = ("ready", "ready") if admin else ("off", "needs administrator")
+    return out
+
+
 class Session:
     def __init__(self, hub, options):
         OWN_TREE.reset(os.getpid())
@@ -4354,9 +4387,10 @@ class Theme:
 
 STATE_COLORS = {"running": Theme.GREEN, "done": Theme.GREEN, "starting": Theme.YELLOW,
                 "finishing": Theme.YELLOW, "warn": Theme.YELLOW, "failed": Theme.RED, "off": Theme.MUTE,
-                "idle": Theme.MUTE}
+                "idle": Theme.MUTE, "ready": Theme.GREEN}
 STATE_WORDS = {"running": "running", "done": "done", "starting": "starting", "finishing": "finishing",
-               "warn": "limited", "failed": "failed", "off": "off", "idle": "idle"}
+               "warn": "limited", "failed": "failed", "off": "off", "idle": "idle", "ready": "ready"}
+READY_RECHECK = 10.0
 LEVEL_COLORS = {INFO: Theme.FG, CHANGE: Theme.YELLOW, WARN: Theme.ORANGE, ERROR: Theme.RED, MARK: Theme.PURPLE}
 LEVEL_ROWS = {MARK: Theme.ROW_MARK, ERROR: Theme.ROW_ERROR, WARN: Theme.ROW_WARN}
 LEVEL_BY_LABEL = {label: level for level, label in LEVEL_LABELS.items()}
@@ -4806,6 +4840,8 @@ class App:
         self.empty_state = None
         self.blink = False
         self.pulse_job = None
+        self.readiness = None
+        self.readiness_at = 0.0
         self.admin = is_admin()
         saved_sources = self.settings.get("sources") if isinstance(self.settings.get("sources"), dict) else {}
         self.saved_sources = {name: bool(saved_sources.get(name, True)) for name in SOURCE_NAMES}
@@ -4916,8 +4952,8 @@ class App:
             self.rows[name] = row
         legend = tk.Frame(left, bg=Theme.PANEL)
         legend.pack(side="bottom", fill="x", padx=self.px(12), pady=self.px(10))
-        for color, text in ((Theme.GREEN, "running"), (Theme.YELLOW, "starting, busy or limited"),
-                            (Theme.RED, "failed"), (Theme.MUTE, "off or idle")):
+        for color, text in ((Theme.GREEN, "running or ready"), (Theme.YELLOW, "starting, busy or limited"),
+                            (Theme.RED, "failed"), (Theme.MUTE, "off or not available")):
             line = tk.Frame(legend, bg=Theme.PANEL)
             line.pack(side="top", anchor="w", pady=1)
             led = Led(line, max(7, self.px(8)), Theme.PANEL)
@@ -5341,10 +5377,13 @@ class App:
     def _refresh(self):
         try:
             status, counts = self.hub.snapshot()
+            session = self.session
+            ready = self._readiness() if session is None or session.finished.is_set() else {}
             for name, row in self.rows.items():
                 state, note = status.get(name, ("idle", ""))
+                if state == "idle" and name in ready:
+                    state, note = ready[name]
                 row.show(state, note, counts.get(name, 0))
-            session = self.session
             if session is not None and not session.stop_event.is_set():
                 self.blink = not self.blink
                 self.rec_led.set(Theme.RED if self.blink else Theme.REC_DIM)
@@ -5358,6 +5397,13 @@ class App:
         except Exception:
             self._tk_error(*sys.exc_info())
         self.root.after(500, self._refresh)
+
+    def _readiness(self):
+        now = time.time()
+        if self.readiness is None or now - self.readiness_at > READY_RECHECK:
+            self.readiness = source_readiness(self.admin, self.options)
+            self.readiness_at = now
+        return self.readiness
 
     def _busy_note(self):
         session = self.session
@@ -5418,6 +5464,8 @@ class App:
         self.rec_led.set(Theme.RED if running else (Theme.YELLOW if state == "finishing" else Theme.PANEL))
         self.rec_label.configure(text="REC" if running else "")
         session = self.session
+        if state == "done":
+            self.readiness = None
         if state == "done" and session is not None:
             self.timer.configure(text=duration_clock((session.stopped_at or time.time()) - session.started),
                                  fg=Theme.DIM)
